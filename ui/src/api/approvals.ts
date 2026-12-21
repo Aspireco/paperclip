@@ -1,7 +1,25 @@
 import type { Approval, ApprovalComment, Issue } from "@paperclipai/shared";
 import { api } from "./client";
 
+export interface ApprovalInboxItem extends Approval {
+  company: { id: string; name: string; issuePrefix: string };
+  requesterAgentName: string | null;
+  card: { body: string; createdAt: string } | null;
+  /** True only while the held tool action can still run; null when the approval is not a tool action. */
+  live: boolean | null;
+  issue: { id: string; identifier: string | null; title: string } | null;
+  /** "auto" for an auto-approved item, else the deciding user id; null while undecided. */
+  decidedBy: string | null;
+}
+
+export interface ApprovalsInbox {
+  pending: ApprovalInboxItem[];
+  expired: ApprovalInboxItem[];
+  recent: ApprovalInboxItem[];
+}
+
 export const approvalsApi = {
+  inbox: () => api.get<ApprovalsInbox>("/approvals/inbox"),
   list: (companyId: string, status?: string) =>
     api.get<Approval[]>(
       `/companies/${companyId}/approvals${status ? `?status=${encodeURIComponent(status)}` : ""}`,

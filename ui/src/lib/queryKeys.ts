@@ -576,6 +576,7 @@ export const queryKeys = {
       ["budgets", "overview", companyId] as const,
   },
   approvals: {
+    inbox: ["approvals", "inbox"] as const,
     list: (companyId: string, status?: string) =>
       ["approvals", companyId, status] as const,
     detail: (approvalId: string) =>

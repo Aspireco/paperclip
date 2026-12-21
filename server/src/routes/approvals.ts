@@ -1,6 +1,16 @@
 import { Router, type Request } from "express";
-import { and, eq } from "drizzle-orm";
-import { heartbeatRuns, toolActionRequests, type Db } from "@paperclipai/db";
+import { and, desc, eq, gte, inArray, asc } from "drizzle-orm";
+import {
+  agents,
+  approvalComments,
+  approvals,
+  companies,
+  heartbeatRuns,
+  issueApprovals,
+  issues,
+  toolActionRequests,
+  type Db,
+} from "@paperclipai/db";
 import {
   addApprovalCommentSchema,
   createApprovalSchema,
@@ -247,6 +257,145 @@ export function approvalRoutes(
     const status = req.query.status as string | undefined;
     const result = await svc.list(companyId, status);
     res.json(result.map((approval) => redactApprovalPayload(approval)));
+  });
+
+  // Aspireco: one screen across every company the board user can open. Bounded queries, batched by id:
+  // companies, open approvals, recent decisions, then agents / comments / held actions / issues for
+  // those approvals. Registered BEFORE /approvals/:id so "inbox" is never read as an id.
+  router.get("/approvals/inbox", async (req, res) => {
+    assertBoard(req);
+    const allCompanies = await db
+      .select({ id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix })
+      .from(companies);
+    const accessible: typeof allCompanies = [];
+    for (const company of allCompanies) {
+      if (!hasCompanyAccess(req, company.id)) continue;
+      const decision = await access.decide({
+        actor: req.actor,
+        action: "company_scope:read",
+        resource: { type: "company", companyId: company.id },
+      });
+      if (decision.allowed) accessible.push(company);
+    }
+    const companyById = new Map(accessible.map((company) => [company.id, company]));
+    const companyIds = [...companyById.keys()];
+    if (companyIds.length === 0) {
+      res.json({ pending: [], expired: [], recent: [] });
+      return;
+    }
+
+    const now = new Date();
+    const cutoff = new Date(now.getTime() - 48 * 60 * 60 * 1000);
+    const openRows = await db
+      .select()
+      .from(approvals)
+      .where(and(inArray(approvals.companyId, companyIds), inArray(approvals.status, ["pending", "revision_requested"])))
+      .orderBy(desc(approvals.createdAt));
+    const recentRows = (
+      await db
+        .select()
+        .from(approvals)
+        .where(and(
+          inArray(approvals.companyId, companyIds),
+          inArray(approvals.status, ["approved", "rejected"]),
+          gte(approvals.decidedAt, cutoff),
+        ))
+        .orderBy(desc(approvals.decidedAt))
+        .limit(50)
+    ).filter((row) => row.decidedAt !== null && row.decidedAt >= cutoff && companyById.has(row.companyId));
+    const open = openRows.filter((row) => companyById.has(row.companyId));
+    const all = [...open, ...recentRows];
+    const allIds = all.map((row) => row.id);
+
+    const payloadOf = (row: { payload: unknown }) => (row.payload ?? {}) as Record<string, any>;
+    const agentIds = [...new Set(all.map((row) => row.requestedByAgentId).filter((id): id is string => !!id))];
+    const commentIds = [...new Set(all
+      .map((row) => payloadOf(row).details?.commentId)
+      .filter((id): id is string => typeof id === "string"))];
+    const actionIds = [...new Set(all.map((row) => toolActionRequestIdOf(row)).filter((id): id is string => !!id))];
+
+    const agentRows = agentIds.length
+      ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, agentIds))
+      : [];
+    const commentRows = commentIds.length
+      ? await db
+          .select({ id: approvalComments.id, approvalId: approvalComments.approvalId, body: approvalComments.body, createdAt: approvalComments.createdAt })
+          .from(approvalComments)
+          .where(inArray(approvalComments.id, commentIds))
+      : [];
+    const actionRows = actionIds.length
+      ? await db
+          .select({
+            id: toolActionRequests.id,
+            approvalId: toolActionRequests.approvalId,
+            companyId: toolActionRequests.companyId,
+            status: toolActionRequests.status,
+            expiresAt: toolActionRequests.expiresAt,
+          })
+          .from(toolActionRequests)
+          .where(inArray(toolActionRequests.id, actionIds))
+      : [];
+    const linkRows = allIds.length
+      ? await db
+          .select({ approvalId: issueApprovals.approvalId, issueId: issueApprovals.issueId })
+          .from(issueApprovals)
+          .where(inArray(issueApprovals.approvalId, allIds))
+          .orderBy(asc(issueApprovals.createdAt))
+      : [];
+    const issueIds = [...new Set(linkRows.map((row) => row.issueId))];
+    const issueRows = issueIds.length
+      ? await db
+          .select({ id: issues.id, identifier: issues.identifier, title: issues.title })
+          .from(issues)
+          .where(inArray(issues.id, issueIds))
+      : [];
+
+    const agentName = new Map(agentRows.map((row) => [row.id, row.name]));
+    const commentByIdAndApproval = new Map(commentRows.map((row) => [`${row.id}:${row.approvalId}`, row]));
+    const actionById = new Map(actionRows.map((row) => [row.id, row]));
+    const issueById = new Map(issueRows.map((row) => [row.id, row]));
+    const firstIssueByApproval = new Map<string, string>();
+    for (const link of linkRows) if (!firstIssueByApproval.has(link.approvalId)) firstIssueByApproval.set(link.approvalId, link.issueId);
+
+    const toItem = (row: (typeof all)[number]) => {
+      const payload = payloadOf(row);
+      const commentId = payload.details?.commentId;
+      const comment = typeof commentId === "string" ? commentByIdAndApproval.get(`${commentId}:${row.id}`) : undefined;
+      const actionId = toolActionRequestIdOf(row);
+      let live: boolean | null = null;
+      if (actionId) {
+        const held = actionById.get(actionId);
+        live = !!held
+          && held.approvalId === row.id
+          && held.companyId === row.companyId
+          && held.status === "pending"
+          && (held.expiresAt === null || held.expiresAt > now);
+      }
+      const issueId = firstIssueByApproval.get(row.id);
+      const issue = issueId ? issueById.get(issueId) : undefined;
+      const company = companyById.get(row.companyId)!;
+      return {
+        ...redactApprovalPayload(row),
+        company: { id: company.id, name: company.name, issuePrefix: company.issuePrefix },
+        requesterAgentName: row.requestedByAgentId ? agentName.get(row.requestedByAgentId) ?? null : null,
+        card: comment ? { body: comment.body, createdAt: comment.createdAt.toISOString() } : null,
+        live,
+        issue: issue ? { id: issue.id, identifier: issue.identifier ?? null, title: issue.title } : null,
+        decidedBy:
+          row.decidedByUserId === null
+            ? null
+            : row.decidedByUserId === "auto-approver"
+              ? "auto"
+              : row.decidedByUserId,
+      };
+    };
+
+    const items = open.map(toItem);
+    res.json({
+      pending: items.filter((item) => item.live !== false),
+      expired: items.filter((item) => item.live === false).slice(0, 100),
+      recent: recentRows.map(toItem),
+    });
   });
 
   router.get("/approvals/:id", async (req, res) => {

@@ -3,6 +3,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   readTaskSidePanelState,
+  taskPanelApprovalsTab,
   taskPanelDocumentTab,
   taskPanelFilesTab,
   taskPanelPropertiesTab,
@@ -27,6 +28,20 @@ describe("task side-panel persistence", () => {
     expect(readTaskSidePanelState("user-1", "company-1", "task-1", true)).toMatchObject({
       state: { tabs: [], activeTabId: null },
       userInteracted: true,
+    });
+  });
+
+  it("persists and restores the approvals tab", () => {
+    writeTaskSidePanelState("user-1", "company-1", "task-approvals", {
+      state: { tabs: [taskPanelPropertiesTab(), taskPanelApprovalsTab()], activeTabId: "approvals" },
+      launcherOpen: false,
+      userInteracted: true,
+      autoPlanHandled: false,
+      updatedAt: 1,
+    });
+    expect(readTaskSidePanelState("user-1", "company-1", "task-approvals", true)?.state).toMatchObject({
+      activeTabId: "approvals",
+      tabs: [{ id: "properties" }, { id: "approvals", label: "Approvals", payload: { kind: "approvals" } }],
     });
   });
 
