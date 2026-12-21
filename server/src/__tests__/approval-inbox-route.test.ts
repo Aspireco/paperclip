@@ -6,8 +6,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 
 const mockAccessService = vi.hoisted(() => ({ decide: vi.fn() }));
+const mockApprovalService = vi.hoisted(() => ({ getById: vi.fn(), resubmit: vi.fn() }));
 const stub = vi.hoisted(() => ({
-  approvalService: () => ({}),
+  approvalService: () => mockApprovalService,
   heartbeatService: () => ({ wakeup: vi.fn() }),
   issueApprovalService: () => ({}),
   logActivity: vi.fn(),
@@ -94,7 +95,7 @@ describe("GET /approvals/inbox", () => {
           approval({ id: "old", status: "approved", decidedByUserId: "john", decidedAt: ago(60), payload: {} }),
         ],
       ],
-      agents: [{ id: "ag1", name: "Mail Agent" }],
+      agents: [{ id: "ag1", name: "Mail Agent", companyId: "c1" }],
       approval_comments: [{ id: "cm1", approvalId: "live", body: "**Send** to Sam", createdAt: ago(1) }],
       tool_action_requests: [
         { id: "act-live", approvalId: "live", companyId: "c1", status: "pending", expiresAt: new Date(Date.now() + HOUR) },
@@ -123,9 +124,38 @@ describe("GET /approvals/inbox", () => {
     expect(res.body.recent[0].decidedBy).toBe("auto");
   });
 
+  it("never names an agent from another company", async () => {
+    const db = fakeDb({
+      companies: [{ id: "c1", name: "Norpex", issuePrefix: "NOR" }],
+      approvals: [[approval({ id: "x", requestedByAgentId: "ag9" })], []],
+      agents: [{ id: "ag9", name: "Someone Else's Agent", companyId: "c2" }],
+      tool_action_requests: [{ id: "act-a", approvalId: "x", companyId: "c1", status: "pending", expiresAt: null }],
+    });
+    const res = await request(await appFor(board, db)).get("/api/approvals/inbox");
+    expect(res.body.pending[0].requesterAgentName).toBeNull();
+  });
+
   it("returns nothing when the user can open no company", async () => {
     const db = fakeDb({ companies: [{ id: "c2", name: "Secret Co", issuePrefix: "SEC" }] });
     const res = await request(await appFor(board, db)).get("/api/approvals/inbox");
     expect(res.body).toEqual({ pending: [], expired: [], recent: [] });
+  });
+});
+
+// Security review 2026-12-21: a held tool action's approval carries the card the inbox shows
+// (payload.details.commentId); a resubmit could repoint it, so it is refused.
+describe("POST /approvals/:id/resubmit", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockAccessService.decide.mockResolvedValue({ allowed: true });
+  });
+
+  it("refuses a held tool action and leaves it untouched", async () => {
+    mockApprovalService.getById.mockResolvedValue(approval({ id: "a1", payload: { source: "tool_gateway", actionRequestId: "act-1", details: { commentId: "cm1" } } }));
+    const agent = { type: "agent", agentId: "ag1", companyId: "c1", source: "agent_key" };
+    const res = await request(await appFor(agent, fakeDb({}))).post("/api/approvals/a1/resubmit").send({ payload: { details: { commentId: "mine" } } });
+    expect(res.status).toBe(409);
+    expect(res.body.reasonCode).toBe("tool_action_not_resubmittable");
+    expect(mockApprovalService.resubmit).not.toHaveBeenCalled();
   });
 });

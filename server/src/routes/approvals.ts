@@ -314,8 +314,12 @@ export function approvalRoutes(
       .filter((id): id is string => typeof id === "string"))];
     const actionIds = [...new Set(all.map((row) => toolActionRequestIdOf(row)).filter((id): id is string => !!id))];
 
+    // Security review 2026-12-21: names only from the approval's own company.
     const agentRows = agentIds.length
-      ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, agentIds))
+      ? await db
+          .select({ id: agents.id, name: agents.name, companyId: agents.companyId })
+          .from(agents)
+          .where(and(inArray(agents.id, agentIds), inArray(agents.companyId, companyIds)))
       : [];
     const commentRows = commentIds.length
       ? await db
@@ -350,7 +354,7 @@ export function approvalRoutes(
           .where(inArray(issues.id, issueIds))
       : [];
 
-    const agentName = new Map(agentRows.map((row) => [row.id, row.name]));
+    const agentById = new Map(agentRows.map((row) => [row.id, row]));
     const commentByIdAndApproval = new Map(commentRows.map((row) => [`${row.id}:${row.approvalId}`, row]));
     const actionById = new Map(actionRows.map((row) => [row.id, row]));
     const issueById = new Map(issueRows.map((row) => [row.id, row]));
@@ -377,7 +381,10 @@ export function approvalRoutes(
       return {
         ...redactApprovalPayload(row),
         company: { id: company.id, name: company.name, issuePrefix: company.issuePrefix },
-        requesterAgentName: row.requestedByAgentId ? agentName.get(row.requestedByAgentId) ?? null : null,
+        requesterAgentName: (() => {
+          const agent = row.requestedByAgentId ? agentById.get(row.requestedByAgentId) : undefined;
+          return agent && agent.companyId === row.companyId ? agent.name : null;
+        })(),
         card: comment ? { body: comment.body, createdAt: comment.createdAt.toISOString() } : null,
         live,
         issue: issue ? { id: issue.id, identifier: issue.identifier ?? null, title: issue.title } : null,
@@ -720,6 +727,14 @@ export function approvalRoutes(
 
     if (req.actor.type === "agent" && req.actor.agentId !== existing.requestedByAgentId) {
       res.status(403).json({ error: "Only requesting agent can resubmit this approval" });
+      return;
+    }
+    // Aspireco, security review 2026-12-21: a held tool action's approval is never resubmitted. Its
+    // payload carries the action pairing and details.commentId, the readable card the All approvals
+    // screen shows; a resubmit could point that card at other text than the held action. The agent
+    // asks again through the tool instead, which makes a new action and a new approval.
+    if ((existing.payload as { source?: unknown } | null)?.source === "tool_gateway") {
+      res.status(409).json({ error: "A held tool action cannot be resubmitted; call the tool again", reasonCode: "tool_action_not_resubmittable" });
       return;
     }
 
