@@ -4,6 +4,7 @@ import { Link } from "@/lib/router";
 import { approvalsApi, type ApprovalInboxItem } from "../api/approvals";
 import { useApprovalsInbox } from "../hooks/useApprovalsInbox";
 import { MarkdownBody } from "./MarkdownBody";
+import { ApprovalPayloadRenderer } from "./ApprovalPayload";
 import { Button } from "@/components/ui/button";
 import { timeAgo } from "../lib/timeAgo";
 import { cn } from "../lib/utils";
@@ -74,18 +75,27 @@ function PendingCard({ item, compact }: { item: ApprovalInboxItem; compact?: boo
       void queryClient.invalidateQueries({ queryKey: ["approvals"] });
     },
   });
+  // A held tool action (live is not null) waits for Hermes' card: its send is refused until the
+  // draft is stamped, which happens with the card. Any other approval (an agent's own board request)
+  // never gets a card, so it shows its own payload and can be decided at once (2026-12-21 fix).
+  const isToolAction = item.live !== null;
+  const waitingForCard = isToolAction && !item.card;
   return (
     <li className={cn("rounded-lg border border-border bg-card", compact ? "p-2.5" : "p-4")} data-testid="approval-pending">
       <ItemHeader item={item} />
-      <div className="mt-1 text-sm font-medium">{approvalTitle(item)}</div>
+      {item.card ? null : <div className="mt-1 text-sm font-medium">{approvalTitle(item)}</div>}
       {item.card ? (
         <CardBody body={item.card.body} compact={compact} />
-      ) : (
+      ) : waitingForCard ? (
         <p className="mt-2 text-sm text-muted-foreground">Preparing the preview…</p>
+      ) : (
+        <div className={cn("text-sm", compact ? "mt-1.5" : "mt-2")} data-testid="approval-payload">
+          <ApprovalPayloadRenderer type={item.type} payload={(item.payload ?? {}) as Record<string, unknown>} hidePrimaryTitle />
+        </div>
       )}
       {error ? <p role="alert" className="mt-2 text-sm text-destructive">{error}</p> : null}
       <div className="mt-3 flex gap-2">
-        <Button size="sm" disabled={!item.card || decide.isPending} onClick={() => decide.mutate("approve")}>
+        <Button size="sm" disabled={waitingForCard || decide.isPending} onClick={() => decide.mutate("approve")}>
           Approve
         </Button>
         <Button size="sm" variant="outline" disabled={decide.isPending} onClick={() => decide.mutate("reject")}>

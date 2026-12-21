@@ -65,6 +65,21 @@ describe("AllApprovalsList", () => {
     act(() => root.unmount());
   });
 
+  it("an agent's own board request has no card: it shows its own summary and can be approved at once", async () => {
+    inbox.mockResolvedValue({
+      pending: [{ ...base, id: "b1", live: null, card: null, payload: { title: "Approve Canpar booking", summary: "Pickup Dec 4 from Omcan" } }],
+      expired: [], recent: [],
+    });
+    const { el, root } = await render();
+    expect(el.textContent).not.toContain("Preparing the preview");
+    expect(el.textContent).toContain("Approve Canpar booking");
+    expect(el.textContent).toContain("Pickup Dec 4 from Omcan");
+    const card = el.querySelector('[data-testid="approval-pending"]')!;
+    const approve = [...card.querySelectorAll("button")].find((b) => b.textContent === "Approve") as HTMLButtonElement;
+    expect(approve.disabled).toBe(false);
+    act(() => root.unmount());
+  });
+
   it("shows expired and done items once their sections are opened", async () => {
     const { el, root } = await render();
     const toggle = (label: string) => [...el.querySelectorAll("button")].find((b) => b.textContent?.includes(label))!;
