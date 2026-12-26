@@ -22,6 +22,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { heartbeatService } from "./heartbeat.js";
+import { issueService } from "./issues.js";
 
 const terminalStatuses: Array<typeof toolActionRequests.$inferSelect.status> = [
   "executed",
@@ -36,6 +37,8 @@ export function toolActionDeliveryService(
   db: Db,
   heartbeat: Pick<ReturnType<typeof heartbeatService>, "wakeup">,
 ) {
+  let issueSvcInstance: ReturnType<typeof issueService> | null = null;
+  const issueSvc = () => (issueSvcInstance ??= issueService(db));
   async function deliver(actionRequestId: string) {
     return db.transaction(async (tx) => {
       const [source] = await tx
@@ -212,6 +215,16 @@ export function toolActionDeliveryService(
             .limit(1)
         )[0];
       if (!(await existing())) {
+        // Aspireco: a task waiting on an unfinished blocker stays idle. Heartbeat
+        // records the wake as a skipped receipt, which existing() never counts,
+        // so every sweep tick retried and wrote another receipt, forever (1.1M
+        // rows by 2026-12). Hold the outcome instead; the sweep delivers it on the
+        // first tick after the last blocker is done. A task holding an execution
+        // lock still goes to heartbeat, which may defer the wake into that run.
+        if (!issue.executionRunId) {
+          const readiness = (await issueSvc().listDependencyReadiness(source.companyId, [issue.id], tx)).get(issue.id);
+          if (readiness && !readiness.isDependencyReady) return false;
+        }
         // Keep the wake bounded. The task interaction API is the durable full
         // result reference for omitted or shortened results; never replay calls.
         const inlineOutcomes = outcomes.slice(0, 8);

@@ -17,6 +17,7 @@ import {
   createDb,
   heartbeatRuns,
   issueApprovals,
+  issueRelations,
   issues,
   projects,
   issueThreadInteractions,
@@ -506,6 +507,58 @@ describeEmbeddedPostgres("tool gateway service", () => {
     expect((await db.select().from(toolActionDeliveries))[0].deliveredAt).not.toBeNull();
     expect(await delivery.sweepPending()).toEqual({ scanned: 0, delivered: 0 });
     expect(wakeup).not.toHaveBeenCalled();
+  });
+
+  async function createBlockedDeclinedOutcome() {
+    const fixture = await createRunFixture(db);
+    const { company, agent, issue, run } = fixture;
+    await db.insert(toolPolicies).values({ companyId: company.id, name: "Ask first", policyType: "require_approval", selectors: { toolName: "mcp-remote-fixture:update_note" } });
+    const gateway = createTestToolGatewayService(db);
+    const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:update_note", parameters: { noteId: "blocked" } })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [request] = await db.select().from(toolActionRequests);
+    await gateway.declineActionRequest({ companyId: company.id, actionRequestId: request.id, actor: { userId: "reviewer" } });
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
+    const [blocker] = await db.insert(issues).values({ companyId: company.id, title: "Blocker", status: "in_review" }).returning();
+    await db.insert(issueRelations).values({ companyId: company.id, issueId: blocker.id, relatedIssueId: issue.id, type: "blocks" });
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issue.id));
+    // Mirrors heartbeat admission: a dependency-blocked task with no execution
+    // lock gets a skipped receipt (which never counts as a delivered wake).
+    const wakeup = vi.fn(async (agentId: string, input: any) => {
+      const [target] = await db.select().from(issues).where(eq(issues.id, issue.id));
+      const readiness = (await issueService(db).listDependencyReadiness(company.id, [issue.id])).get(issue.id);
+      const blocked = !target.executionRunId && readiness && !readiness.isDependencyReady;
+      return (await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId, source: input.source,
+        idempotencyKey: input.idempotencyKey, payload: input.payload,
+        ...(blocked ? { status: "skipped", reason: "issue_dependencies_blocked" } : {}) }).returning())[0] as any;
+    });
+    return { ...fixture, blocker, request, wakeup };
+  }
+
+  it("Aspireco: holds an outcome while its task waits on a blocker, writing nothing per sweep, then delivers once", async () => {
+    const { blocker, request, wakeup } = await createBlockedDeclinedOutcome();
+    const delivery = toolActionDeliveryService(db, { wakeup });
+    for (let tick = 0; tick < 3; tick++) await delivery.sweepPending();
+    expect(wakeup).not.toHaveBeenCalled();
+    expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
+    expect((await db.select().from(toolActionDeliveries))[0].deliveredAt).toBeNull();
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, blocker.id));
+    await delivery.sweepPending();
+    await delivery.sweepPending();
+    expect(wakeup).toHaveBeenCalledTimes(1);
+    expect(wakeup.mock.calls[0][1].payload.toolAction).toMatchObject({ actionRequestId: request.id, executionStatus: "rejected" });
+    expect((await db.select().from(agentWakeupRequests)).map((row) => row.status)).not.toContain("skipped");
+    expect((await db.select().from(toolActionDeliveries))[0].deliveredAt).not.toBeNull();
+  });
+
+  it("Aspireco: still hands a blocked task's outcome to heartbeat while the task holds an execution lock", async () => {
+    const { company, agent, issue, wakeup } = await createBlockedDeclinedOutcome();
+    const [lockHolder] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+      invocationSource: "assignment", status: "running", contextSnapshot: { issueId: issue.id } }).returning();
+    await db.update(issues).set({ executionRunId: lockHolder.id }).where(eq(issues.id, issue.id));
+    await toolActionDeliveryService(db, { wakeup }).sweepPending();
+    expect(wakeup).toHaveBeenCalledTimes(1);
+    expect((await db.select().from(toolActionDeliveries))[0].deliveredAt).not.toBeNull();
   });
 
   it("recovers expired reviews beyond a full batch of approvals that cannot recover", async () => {
